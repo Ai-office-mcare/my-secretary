@@ -26,6 +26,9 @@ let calMonth = startOfMonth(new Date());
 let selDay = ymd(new Date());
 let items = [];
 let diaries = {};
+let diarySeq = 0; // 일기를 저장할 때마다 +1 (저장 전에 읽기 시작한 옛 자료로 되돌아가지 않게)
+let drafts = {}; // 아직 [저장] 을 누르지 않은 일기 글 { 날짜: 글 }
+let draftsOf = null; // drafts 가 누구 것인지 (user.id)
 let editing = null; // 편집 중인 항목 (null = 없음, {} = 새 항목)
 let trainForm = false; // 열차 예약대기 결제 알림 창을 띄웠는가
 let ringing = new Set(); // 이미 화면에 띄운 알람 id
@@ -92,6 +95,7 @@ function renderAuth(msg = "") {
 
 // ── 자료 ────────────────────────────────────────────────
 async function loadAll() {
+  const seq = diarySeq;
   const [a, b] = await Promise.all([
     sb.from("sec_items").select("*").order("due_at", { ascending: true, nullsFirst: false }),
     sb.from("sec_diary").select("day,body,updated_at"),
@@ -99,8 +103,10 @@ async function loadAll() {
   if (a.error) toast("일정을 불러오지 못했습니다: " + a.error.message, "bad");
   if (b.error) toast("일기를 불러오지 못했습니다: " + b.error.message, "bad");
   items = a.data || [];
-  diaries = {};
-  for (const d of b.data || []) diaries[d.day] = d;
+  if (!b.error && seq === diarySeq) {
+    diaries = {};
+    for (const d of b.data || []) diaries[d.day] = d;
+  }
 }
 
 async function saveItem(data) {
@@ -157,6 +163,11 @@ function render() {
   else renderSettings();
 }
 
+// 앱이 스스로 새로 고칠 때(30초마다 · 다시 볼 때)는 이것을 씁니다.
+// ★ 2026-12-27 대표님 요청: 일기를 쓰는 중에 화면을 다시 그리면 글쓰기가 끊겨서, 커서가 일기 칸에 있으면 그대로 둡니다
+function writingDiary() { return ["d-body", "diary-quick"].includes(document.activeElement?.id); }
+function refresh() { if (!writingDiary()) render(); }
+
 // ── 캘린더 ──────────────────────────────────────────────
 function renderCal() {
   const y = calMonth.getFullYear(), m = calMonth.getMonth();
@@ -197,15 +208,16 @@ function renderCal() {
       </div>
       <div id="day-list" style="margin-top:8px"></div>
       <h3 style="margin:14px 0 6px">이날 일기</h3>
-      <textarea id="diary-quick" placeholder="오늘 있었던 일, 생각을 적어 두세요. 자동 저장됩니다.">${esc(diaries[selDay]?.body || "")}</textarea>
-      <p class="muted" id="diary-state">${diaries[selDay]?.updated_at ? "저장됨 " + whenText(diaries[selDay].updated_at) : ""}</p>
+      <textarea id="diary-quick" placeholder="오늘 있었던 일, 생각을 적고 [일기 저장] 을 누르세요.">${esc(diaryText(selDay))}</textarea>
+      <button class="btn big" id="diary-save" style="margin-top:8px">일기 저장</button>
+      <p class="muted" id="diary-state"></p>
     </div>`;
   $("#prev").onclick = () => { calMonth = new Date(y, m - 1, 1); render(); };
   $("#next").onclick = () => { calMonth = new Date(y, m + 1, 1); render(); };
   for (const b of main.querySelectorAll(".day")) b.onclick = () => { selDay = b.dataset.day; render(); };
   $("#add-day").onclick = () => openEditor({ due_at: new Date(selDay + "T09:00:00").toISOString() });
   renderItemList($("#day-list"), (byDay[selDay] || []), "이날 일정이 없습니다.");
-  wireDiary($("#diary-quick"), $("#diary-state"), selDay);
+  wireDiary($("#diary-quick"), $("#diary-save"), $("#diary-state"), selDay);
 }
 
 // ── 일정 목록 (공통) ─────────────────────────────────────
@@ -449,33 +461,59 @@ function renderTodo() {
 
 // ── 일기 ──────────────────────────────────────────────
 function renderDiary() {
-  const days = Object.keys(diaries).filter((k) => diaries[k].body).sort().reverse();
+  const days = [...new Set([...Object.keys(diaries).filter((k) => diaries[k].body), ...Object.keys(drafts)])].sort().reverse();
   main.innerHTML = `
     <div class="card">
       <div class="grid2"><label class="f"><span>날짜</span><input type="date" id="d-day" value="${selDay}"></label></div>
-      <textarea id="d-body" style="min-height:220px;margin-top:8px" placeholder="오늘의 일기. 자동 저장됩니다.">${esc(diaries[selDay]?.body || "")}</textarea>
-      <p class="muted" id="d-state">${diaries[selDay]?.updated_at ? "저장됨 " + whenText(diaries[selDay].updated_at) : ""}</p>
+      <textarea id="d-body" style="min-height:220px;margin-top:8px" placeholder="오늘의 일기를 적고 [일기 저장] 을 누르세요.">${esc(diaryText(selDay))}</textarea>
+      <button class="btn big" id="d-save" style="margin-top:8px">일기 저장</button>
+      <p class="muted" id="d-state"></p>
     </div>
     <div class="card"><h3 style="margin:0 0 8px">지난 일기</h3>
-      ${days.length ? days.slice(0, 60).map((k) => `<div class="item" data-day="${k}"><div class="t">${k}</div><div class="m">${esc(diaries[k].body.slice(0, 120))}${diaries[k].body.length > 120 ? "…" : ""}</div></div>`).join("") : `<p class="muted">아직 쓴 일기가 없습니다.</p>`}
+      ${days.length ? days.slice(0, 60).map((k) => `<div class="item" data-day="${k}"><div class="t">${k}${k in drafts ? ` <span class="pill todo">저장 안 함</span>` : ""}</div><div class="m">${esc(diaryText(k).slice(0, 120))}${diaryText(k).length > 120 ? "…" : ""}</div></div>`).join("") : `<p class="muted">아직 쓴 일기가 없습니다.</p>`}
     </div>`;
   $("#d-day").onchange = (e) => { selDay = e.target.value; render(); };
-  wireDiary($("#d-body"), $("#d-state"), selDay);
+  wireDiary($("#d-body"), $("#d-save"), $("#d-state"), selDay);
   main.querySelectorAll(".item[data-day]").forEach((el) => el.onclick = () => { selDay = el.dataset.day; render(); });
 }
-function wireDiary(ta, state, day) {
-  let t = null;
-  ta.oninput = () => {
-    state.textContent = "저장 중...";
-    clearTimeout(t);
-    t = setTimeout(async () => {
-      const body = ta.value;
-      const { error } = await sb.from("sec_diary").upsert({ day, body, user_id: user.id }, { onConflict: "user_id,day" });
-      if (error) { state.textContent = "저장하지 못했습니다: " + error.message; state.className = "notice bad"; return; }
-      diaries[day] = { day, body, updated_at: new Date().toISOString() };
-      state.className = "muted"; state.textContent = "저장됨 " + whenText(diaries[day].updated_at);
-    }, 800);
+// ★ 2026-12-27 대표님 요청: 자동 저장을 없애고 [일기 저장] 을 누를 때만 저장합니다.
+//   아직 저장하지 않은 글은 이 기기에만 적어 두어(drafts) 날짜를 옮기거나 앱이 꺼져도 남습니다. 저장하면 지웁니다.
+function draftKey() { return "sec.diary.draft." + draftsOf; }
+function loadDrafts() {
+  if (draftsOf === user.id) return;
+  draftsOf = user.id;
+  try { drafts = JSON.parse(localStorage.getItem(draftKey()) || "{}"); } catch { drafts = {}; }
+}
+function setDraft(day, body) {
+  if (body === (diaries[day]?.body || "")) delete drafts[day]; else drafts[day] = body;
+  try {
+    if (Object.keys(drafts).length) localStorage.setItem(draftKey(), JSON.stringify(drafts)); else localStorage.removeItem(draftKey());
+  } catch { /* 저장 못 하는 환경 */ }
+}
+function diaryText(day) { return drafts[day] ?? diaries[day]?.body ?? ""; }
+function wireDiary(ta, btn, state, day) {
+  let saving = false;
+  const show = () => {
+    const unsaved = day in drafts;
+    btn.disabled = saving || !unsaved;
+    btn.textContent = saving ? "저장 중..." : "일기 저장";
+    state.className = "muted";
+    state.textContent = unsaved ? "아직 저장하지 않았습니다. [일기 저장] 을 눌러 주세요." : diaries[day]?.updated_at ? "저장됨 " + whenText(diaries[day].updated_at) : "";
   };
+  ta.oninput = () => { setDraft(day, ta.value); show(); };
+  btn.onclick = async () => {
+    const body = ta.value;
+    saving = true; show();
+    const { error } = await sb.from("sec_diary").upsert({ day, body, user_id: user.id }, { onConflict: "user_id,day" });
+    saving = false;
+    if (error) { show(); state.textContent = "저장하지 못했습니다: " + error.message; state.className = "notice bad"; return; }
+    diarySeq++;
+    diaries[day] = { day, body, updated_at: new Date().toISOString() };
+    setDraft(day, diaryText(day)); // 저장하는 동안 더 쓴 글이 있으면 그것은 '저장 안 함' 으로 남습니다
+    show(); toast("일기를 저장했습니다.");
+    if (!editing && !trainForm) refresh();
+  };
+  show();
 }
 
 // ── 설정 · 알림 받기 ──────────────────────────────────────
@@ -678,7 +716,7 @@ async function boot() {
     const hadController = !!navigator.serviceWorker.controller;
     let reloaded = false;
     navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (!hadController || reloaded || editing || trainForm) return;
+      if (!hadController || reloaded || editing || trainForm || writingDiary()) return;
       reloaded = true; location.reload();
     });
     navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((reg) => {
@@ -689,11 +727,12 @@ async function boot() {
     user = session?.user || null;
     if (!user) return renderAuth();
     $("#sub").textContent = "업무지시 · 알람 · 캘린더 · 일기장";
-    await loadAll(); render(); await handleHash(); checkDue();
+    loadDrafts();
+    await loadAll(); refresh(); await handleHash(); checkDue();
   });
   const { data } = await sb.auth.getSession();
   if (!data.session) renderAuth();
-  setInterval(async () => { if (user && !editing) { await loadAll(); if (tab !== "settings") render(); checkDue(); } }, 30000);
+  setInterval(async () => { if (user && !editing) { await loadAll(); if (tab !== "settings") refresh(); checkDue(); } }, 30000);
   window.addEventListener("hashchange", handleHash);
   // 서비스워커가 푸시를 받았을 때 — 앱이 열려 있으면 여기서도 소리·진동·깜빡임 (2026-09-15 대표님 요청 "진동과 소리 같이")
   if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", async (e) => {
@@ -706,6 +745,6 @@ async function boot() {
     if (it) { rungFor[it.id] = it.last_fired_at || null; showAlarm(it, document.hidden, e.data.ring || 1); } // 다시 알림이면 한 번 더 울립니다
     else ringRow();
   });
-  document.addEventListener("visibilitychange", () => { if (document.hidden) return; openedAt = Date.now(); if (user) { loadAll().then(() => { render(); checkDue(); }); } });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) return; openedAt = Date.now(); if (user) { loadAll().then(() => { refresh(); checkDue(); }); } });
 }
 boot();
