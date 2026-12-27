@@ -29,6 +29,8 @@ let diaries = {};
 let diarySeq = 0; // 일기를 저장할 때마다 +1 (저장 전에 읽기 시작한 옛 자료로 되돌아가지 않게)
 let drafts = {}; // 아직 [저장] 을 누르지 않은 일기 글 { 날짜: 글 }
 let draftsOf = null; // drafts 가 누구 것인지 (user.id)
+let diariesLoaded = false; // 일기를 한 번이라도 불러왔는가
+let lastDay = null; // 마지막으로 앱을 본 날 (자정이 지났는지 알기 위해)
 let editing = null; // 편집 중인 항목 (null = 없음, {} = 새 항목)
 let trainForm = false; // 열차 예약대기 결제 알림 창을 띄웠는가
 let ringing = new Set(); // 이미 화면에 띄운 알람 id
@@ -106,6 +108,7 @@ async function loadAll() {
   if (!b.error && seq === diarySeq) {
     diaries = {};
     for (const d of b.data || []) diaries[d.day] = d;
+    diariesLoaded = true;
   }
 }
 
@@ -166,7 +169,7 @@ function render() {
 // 앱이 스스로 새로 고칠 때(30초마다 · 다시 볼 때)는 이것을 씁니다.
 // ★ 2026-12-27 대표님 요청: 일기를 쓰는 중에 화면을 다시 그리면 글쓰기가 끊겨서, 커서가 일기 칸에 있으면 그대로 둡니다
 function writingDiary() { return ["d-body", "diary-quick"].includes(document.activeElement?.id); }
-function refresh() { if (!writingDiary()) render(); }
+function refresh() { if (writingDiary()) return; rollDay(); render(); }
 
 // ── 캘린더 ──────────────────────────────────────────────
 function renderCal() {
@@ -194,7 +197,7 @@ function renderCal() {
           if (!d) return `<div></div>`;
           const k = ymd(d);
           const list = byDay[k] || [];
-          const dots = list.slice(0, 4).map((it) => `<span class="dot ${it.status === "done" || it.status === "closed" ? "done" : ""}"></span>`).join("") + (diaries[k]?.body ? `<span class="dot diary"></span>` : "");
+          const dots = list.slice(0, 4).map((it) => `<span class="dot ${it.status === "done" || it.status === "closed" ? "done" : ""}"></span>`).join("") + (savedText(k) ? `<span class="dot diary"></span>` : "");
           return `<button class="day ${k === today ? "today" : ""} ${k === selDay ? "sel" : ""}" data-day="${k}">
             <span class="n ${d.getDay() === 0 ? "sun" : d.getDay() === 6 ? "sat" : ""}">${d.getDate()}</span><span class="dots">${dots}</span></button>`;
         }).join("")}
@@ -482,23 +485,47 @@ function draftKey() { return "sec.diary.draft." + draftsOf; }
 function loadDrafts() {
   if (draftsOf === user.id) return;
   draftsOf = user.id;
-  try { drafts = JSON.parse(localStorage.getItem(draftKey()) || "{}"); } catch { drafts = {}; }
+  try { drafts = JSON.parse(localStorage.getItem(draftKey()) || "{}"); lastDay = localStorage.getItem("sec.diary.day." + draftsOf); } catch { drafts = {}; lastDay = null; }
 }
-function setDraft(day, body) {
-  if (body === (diaries[day]?.body || "")) delete drafts[day]; else drafts[day] = body;
+function storeDrafts() {
   try {
     if (Object.keys(drafts).length) localStorage.setItem(draftKey(), JSON.stringify(drafts)); else localStorage.removeItem(draftKey());
   } catch { /* 저장 못 하는 환경 */ }
 }
-function diaryText(day) { return drafts[day] ?? diaries[day]?.body ?? ""; }
+function setDraft(day, body) {
+  if (body === savedText(day)) delete drafts[day]; else drafts[day] = body;
+  storeDrafts();
+}
+// ★ 2026-12-27 대표님 요청: 일기를 메모장으로 — 자정이 지나면 글이 다음 날로 이어집니다.
+//   오늘 저장한 글이 없으면 가장 가까운 지난날의 글을 오늘 글로 보여 줍니다. 지난날 글은 그대로 남고, 고쳐서 저장하면 오늘 글이 됩니다.
+//   (지우고 저장하면 빈 글이 저장되므로 다음 날도 빈 메모로 시작합니다)
+function carriedFrom(day) {
+  if (diaries[day] || day !== ymd(new Date())) return null;
+  return Object.keys(diaries).filter((k) => k < day).sort().pop() || null;
+}
+function savedText(day) { return diaries[carriedFrom(day) || day]?.body || ""; }
+function diaryText(day) { return drafts[day] ?? savedText(day); }
+// 날짜가 바뀌었으면 보던 화면을 새 오늘로 옮기고, 저장하지 않은 어제 글도 오늘로 옮깁니다 (오늘 글이 이미 있으면 어제 것으로 둡니다)
+function rollDay() {
+  const today = ymd(new Date());
+  if (!diariesLoaded || lastDay === today) return;
+  if (lastDay && lastDay < today) {
+    if (lastDay in drafts && !(today in drafts) && !diaries[today]) { drafts[today] = drafts[lastDay]; delete drafts[lastDay]; storeDrafts(); }
+    if (selDay === lastDay) { selDay = today; calMonth = startOfMonth(new Date()); }
+  }
+  lastDay = today;
+  try { localStorage.setItem("sec.diary.day." + draftsOf, today); } catch { /* 저장 못 하는 환경 */ }
+}
 function wireDiary(ta, btn, state, day) {
   let saving = false;
   const show = () => {
-    const unsaved = day in drafts;
+    const unsaved = day in drafts, from = carriedFrom(day);
+    // 아직 한 번도 못 불러왔으면 막아 둡니다 — 이어질 메모가 안 보이는 채로 새로 써서 덮지 않게
+    ta.disabled = !diariesLoaded && !unsaved;
     btn.disabled = saving || !unsaved;
     btn.textContent = saving ? "저장 중..." : "일기 저장";
     state.className = "muted";
-    state.textContent = unsaved ? "아직 저장하지 않았습니다. [일기 저장] 을 눌러 주세요." : diaries[day]?.updated_at ? "저장됨 " + whenText(diaries[day].updated_at) : "";
+    state.textContent = unsaved ? "아직 저장하지 않았습니다. [일기 저장] 을 눌러 주세요." : ta.disabled ? "일기를 아직 불러오지 못했습니다. 인터넷을 확인해 주세요. 곧 다시 불러옵니다." : diaries[day]?.updated_at ? "저장됨 " + whenText(diaries[day].updated_at) : from && savedText(day) ? `${Number(from.slice(5, 7))}/${Number(from.slice(8))} 글을 이어 왔습니다.` : "";
   };
   ta.oninput = () => { setDraft(day, ta.value); show(); };
   btn.onclick = async () => {
@@ -745,6 +772,6 @@ async function boot() {
     if (it) { rungFor[it.id] = it.last_fired_at || null; showAlarm(it, document.hidden, e.data.ring || 1); } // 다시 알림이면 한 번 더 울립니다
     else ringRow();
   });
-  document.addEventListener("visibilitychange", () => { if (document.hidden) return; openedAt = Date.now(); if (user) { loadAll().then(() => { refresh(); checkDue(); }); } });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) return; openedAt = Date.now(); if (writingDiary() && lastDay !== ymd(new Date())) document.activeElement.blur(); if (user) { loadAll().then(() => { refresh(); checkDue(); }); } });
 }
 boot();
