@@ -21,7 +21,9 @@ const STATUS_NAMES = { todo: "예정", doing: "진행 중", done: "완료", clos
 const DOW = ["일", "월", "화", "수", "목", "금", "토"];
 
 let user = null;
-let tab = "cal";
+let tab = history.state?.diary ? "diary" : "cal"; // 일기를 보다가 새로고침되면 일기로 돌아옵니다
+let prevTab = "cal"; // 일기를 닫으면 돌아갈 화면
+let diaryList = false; // 일기 화면에서 [지난 글] 목록을 보는 중인가
 let calMonth = startOfMonth(new Date());
 let selDay = ymd(new Date());
 let items = [];
@@ -61,6 +63,7 @@ function toast(msg, tone = "good") {
 // ── 로그인 ──────────────────────────────────────────────
 function renderAuth(msg = "") {
   tabs.hidden = true;
+  document.body.classList.remove("memo");
   main.innerHTML = `
     <div class="auth card">
       <h2 style="margin:0 0 6px">로그인</h2>
@@ -149,12 +152,14 @@ function setTab(t) {
 }
 tabs.addEventListener("click", (e) => {
   const b = e.target.closest("button[data-tab]");
-  if (b) setTab(b.dataset.tab);
+  if (!b) return;
+  if (b.dataset.tab === "diary") openDiary(ymd(new Date())); else setTab(b.dataset.tab);
 });
 
 function render() {
   if (!user) return;
   tabs.hidden = false;
+  document.body.classList.toggle("memo", tab === "diary" && !editing && !trainForm);
   $("#top-right").innerHTML = `<button class="btn ghost small" id="train">🚆 열차</button> <button class="btn ghost small" id="add">+ 추가</button>`;
   $("#add").onclick = () => { trainForm = false; openEditor({}); };
   $("#train").onclick = () => { editing = null; trainForm = true; render(); };
@@ -210,7 +215,7 @@ function renderCal() {
         <button class="btn small" id="add-day">+ 이날 일정</button>
       </div>
       <div id="day-list" style="margin-top:8px"></div>
-      <h3 style="margin:14px 0 6px">이날 일기</h3>
+      <div class="row between" style="margin:14px 0 6px"><h3 style="margin:0">이날 일기</h3><button class="btn ghost small" id="diary-full">크게 쓰기</button></div>
       <textarea id="diary-quick" placeholder="오늘 있었던 일, 생각을 적고 [일기 저장] 을 누르세요.">${esc(diaryText(selDay))}</textarea>
       <button class="btn big" id="diary-save" style="margin-top:8px">일기 저장</button>
       <p class="muted" id="diary-state"></p>
@@ -218,6 +223,7 @@ function renderCal() {
   $("#prev").onclick = () => { calMonth = new Date(y, m - 1, 1); render(); };
   $("#next").onclick = () => { calMonth = new Date(y, m + 1, 1); render(); };
   for (const b of main.querySelectorAll(".day")) b.onclick = () => { selDay = b.dataset.day; render(); };
+  $("#diary-full").onclick = () => openDiary(selDay);
   $("#add-day").onclick = () => openEditor({ due_at: new Date(selDay + "T09:00:00").toISOString() });
   renderItemList($("#day-list"), (byDay[selDay] || []), "이날 일정이 없습니다.");
   wireDiary($("#diary-quick"), $("#diary-save"), $("#diary-state"), selDay);
@@ -463,22 +469,71 @@ function renderTodo() {
 }
 
 // ── 일기 ──────────────────────────────────────────────
+// ★ 2026-12-28 대표님 요청: 일기를 누르면 화면 가득 메모장만 — 위 제목·아래 단추줄을 숨기고(body.memo) 글칸이 화면을 다 씁니다.
+//   휴대폰 '뒤로' 로도 나올 수 있게 방문 기록에 한 칸씩 넣습니다 (1 = 메모장, 2 = 지난 글 목록).
+function openDiary(day) {
+  if (tab !== "diary") prevTab = tab;
+  selDay = day; diaryList = false;
+  history.pushState({ diary: 1 }, "");
+  setTab("diary");
+}
+function diaryUp() {
+  if (diaryList) { diaryList = false; return render(); }
+  if (Object.keys(drafts).length) toast("아직 저장하지 않은 글이 있습니다. 이 기기에는 그대로 남아 있습니다.", "warn");
+  setTab(prevTab);
+}
+function diaryBack() { if (history.state?.diary) history.back(); else diaryUp(); }
+window.addEventListener("popstate", () => {
+  if (!user || tab !== "diary" || /alarm=/.test(location.hash)) return;
+  const depth = history.state?.diary || 0;
+  if (depth === 0) { diaryList = false; diaryUp(); } else if (depth === 1 && diaryList) diaryUp();
+});
 function renderDiary() {
+  if (diaryList) return renderDiaryList();
+  const old = $("#d-body"); // 스스로 새로 고칠 때 읽던 자리를 지킵니다
+  const keep = old?.dataset.day === selDay ? old.scrollTop : 0;
+  main.innerHTML = `
+    <div class="memo-bar">
+      <button class="btn ghost small" id="d-close">‹ 닫기</button>
+      <input type="date" id="d-day" value="${selDay}" aria-label="날짜">
+      <button class="btn ghost small" id="d-list">지난 글</button>
+      <button class="btn small" id="d-save" data-label="저장">저장</button>
+    </div>
+    <p class="muted" id="d-state"></p>
+    <textarea id="d-body" data-day="${selDay}" placeholder="여기에 적고 [저장] 을 누르세요.">${esc(diaryText(selDay))}</textarea>`;
+  $("#d-close").onclick = diaryBack;
+  $("#d-list").onclick = () => { diaryList = true; history.pushState({ diary: 2 }, ""); render(); };
+  $("#d-day").onchange = (e) => { selDay = e.target.value || ymd(new Date()); render(); };
+  const ta = $("#d-body");
+  wireDiary(ta, $("#d-save"), $("#d-state"), selDay);
+  ta.scrollTop = keep;
+  ta.onpointerup = (e) => { tapY = e.clientY - ta.getBoundingClientRect().top; };
+}
+function renderDiaryList() {
   const days = [...new Set([...Object.keys(diaries).filter((k) => diaries[k].body), ...Object.keys(drafts)])].sort().reverse();
   main.innerHTML = `
-    <div class="card">
-      <div class="grid2"><label class="f"><span>날짜</span><input type="date" id="d-day" value="${selDay}"></label></div>
-      <textarea id="d-body" style="min-height:220px;margin-top:8px" placeholder="오늘의 일기를 적고 [일기 저장] 을 누르세요.">${esc(diaryText(selDay))}</textarea>
-      <button class="btn big" id="d-save" style="margin-top:8px">일기 저장</button>
-      <p class="muted" id="d-state"></p>
-    </div>
-    <div class="card"><h3 style="margin:0 0 8px">지난 일기</h3>
-      ${days.length ? days.slice(0, 60).map((k) => `<div class="item" data-day="${k}"><div class="t">${k}${k in drafts ? ` <span class="pill todo">저장 안 함</span>` : ""}</div><div class="m">${esc(diaryText(k).slice(0, 120))}${diaryText(k).length > 120 ? "…" : ""}</div></div>`).join("") : `<p class="muted">아직 쓴 일기가 없습니다.</p>`}
+    <div class="memo-bar"><button class="btn ghost small" id="d-close">‹ 메모로</button><h3 style="margin:0">지난 글</h3></div>
+    <div class="memo-list">
+      ${days.length ? days.slice(0, 60).map((k) => `<div class="item" data-day="${k}"><div class="t">${k}${k in drafts ? ` <span class="pill todo">저장 안 함</span>` : ""}</div><div class="m">${esc(diaryText(k).slice(0, 120))}${diaryText(k).length > 120 ? "…" : ""}</div></div>`).join("") : `<p class="muted">아직 쓴 글이 없습니다.</p>`}
     </div>`;
-  $("#d-day").onchange = (e) => { selDay = e.target.value; render(); };
-  wireDiary($("#d-body"), $("#d-save"), $("#d-state"), selDay);
-  main.querySelectorAll(".item[data-day]").forEach((el) => el.onclick = () => { selDay = el.dataset.day; render(); });
+  $("#d-close").onclick = diaryBack;
+  main.querySelectorAll(".item[data-day]").forEach((el) => el.onclick = () => { selDay = el.dataset.day; diaryBack(); });
 }
+// 휴대폰 자판이 올라오면 남은 높이에 맞춰 메모장을 줄입니다. 누른 자리가 자판에 가려질 때는 그만큼 글을 올립니다.
+let tapY = 0;
+function fitMemo() {
+  const v = window.visualViewport;
+  if (!v || v.scale > 1.01) return; // 손가락으로 확대한 때는 그대로
+  document.documentElement.style.setProperty("--memo-top", v.offsetTop + "px");
+  document.documentElement.style.setProperty("--memo-h", v.height + "px");
+  const ta = $("#d-body");
+  if (!ta || document.activeElement !== ta) return;
+  const over = tapY - (ta.clientHeight - 40);
+  if (over > 0) { ta.scrollTop += over; tapY -= over; }
+}
+window.visualViewport?.addEventListener("resize", fitMemo);
+window.visualViewport?.addEventListener("scroll", fitMemo);
+fitMemo();
 // ★ 2026-12-27 대표님 요청: 자동 저장을 없애고 [일기 저장] 을 누를 때만 저장합니다.
 //   아직 저장하지 않은 글은 이 기기에만 적어 두어(drafts) 날짜를 옮기거나 앱이 꺼져도 남습니다. 저장하면 지웁니다.
 function draftKey() { return "sec.diary.draft." + draftsOf; }
@@ -518,14 +573,15 @@ function rollDay() {
 }
 function wireDiary(ta, btn, state, day) {
   let saving = false;
+  const label = btn.dataset.label || "일기 저장";
   const show = () => {
     const unsaved = day in drafts, from = carriedFrom(day);
     // 아직 한 번도 못 불러왔으면 막아 둡니다 — 이어질 메모가 안 보이는 채로 새로 써서 덮지 않게
     ta.disabled = !diariesLoaded && !unsaved;
     btn.disabled = saving || !unsaved;
-    btn.textContent = saving ? "저장 중..." : "일기 저장";
+    btn.textContent = saving ? "저장 중..." : label;
     state.className = "muted";
-    state.textContent = unsaved ? "아직 저장하지 않았습니다. [일기 저장] 을 눌러 주세요." : ta.disabled ? "일기를 아직 불러오지 못했습니다. 인터넷을 확인해 주세요. 곧 다시 불러옵니다." : diaries[day]?.updated_at ? "저장됨 " + whenText(diaries[day].updated_at) : from && savedText(day) ? `${Number(from.slice(5, 7))}/${Number(from.slice(8))} 글을 이어 왔습니다.` : "";
+    state.textContent = unsaved ? `아직 저장하지 않았습니다. [${label}] 을 눌러 주세요.` : ta.disabled ? "일기를 아직 불러오지 못했습니다. 인터넷을 확인해 주세요. 곧 다시 불러옵니다." : diaries[day]?.updated_at ? "저장됨 " + whenText(diaries[day].updated_at) : from && savedText(day) ? `${Number(from.slice(5, 7))}/${Number(from.slice(8))} 글을 이어 왔습니다.` : "";
   };
   ta.oninput = () => { setDraft(day, ta.value); show(); };
   btn.onclick = async () => {
